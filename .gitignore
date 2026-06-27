@@ -13,3 +13,7 @@ wheels/
 # Environment variables
 .env
 .DS_Store
+
+# PyMC saved models
+models/
+

@@ -467,8 +467,17 @@ def fetch_hawaii_arrivals(start: str, end: str) -> pd.DataFrame:
         except Exception as e:
             print(f"[Hawaii] CSV fallback also failed: {e}")
 
-    # ── Synthetic fallback if remote is unreachable ───────────────────────
+    # ── Fallback if remote is unreachable ──────────────────────────────────
     if monthly_df is None or len(monthly_df) < 12:
+        print("[Hawaii] DBEDT remote source unreachable. Falling back to Google Trends arrivals proxy.")
+        try:
+            result = _fetch_destination_arrivals("Hawaii", start=start, end=end)
+            if not result.empty:
+                return result
+        except Exception as e:
+            print(f"[Hawaii] Google Trends fallback also failed: {e}")
+
+        # If both failed, use synthetic seasonal pattern as a last resort
         print("[Hawaii] Using synthetic seasonal pattern as fallback.")
         monthly_df = _synthetic_hawaii_arrivals(start, end)
 
@@ -480,6 +489,8 @@ def fetch_hawaii_arrivals(start: str, end: str) -> pd.DataFrame:
     ].copy()
 
     if monthly_df.empty:
+        # If the filtered dataframe is empty, use synthetic seasonal pattern
+        print("[Hawaii] Filtered data is empty. Using synthetic seasonal pattern.")
         monthly_df = _synthetic_hawaii_arrivals(start, end)
 
     # ── Interpolate monthly → weekly ──────────────────────────────────────
