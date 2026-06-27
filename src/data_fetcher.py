@@ -25,6 +25,7 @@ import io
 import warnings
 import logging
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -84,21 +85,38 @@ FREEZE_THRESHOLD_F = 25.0   # °F — trips below this count toward the freeze i
 # NOAA helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _noaa_request(endpoint: str, params: dict, token: str) -> dict:
-    """Single NOAA CDO API request with basic error handling."""
+def _noaa_request(endpoint: str, params: dict, token: str, max_retries: int = 3) -> dict:
+    """Single NOAA CDO API request with retry logic for timeouts and rate-limits."""
     headers = {"token": token}
-    resp = requests.get(endpoint, params=params, headers=headers, timeout=30)
-    if resp.status_code == 429:
-        time.sleep(5)
-        resp = requests.get(endpoint, params=params, headers=headers, timeout=30)
-    resp.raise_for_status()
-    return resp.json()
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = requests.get(endpoint, params=params, headers=headers, timeout=60)
+        except requests.exceptions.Timeout:
+            if attempt < max_retries:
+                wait = 5 * attempt
+                print(f"[NOAA] Request timed out (attempt {attempt}/{max_retries}) — retrying in {wait}s")
+                time.sleep(wait)
+                continue
+            raise
+        if resp.status_code == 429:
+            wait = 10 * attempt
+            print(f"[NOAA] Rate limited (attempt {attempt}/{max_retries}) — sleeping {wait}s")
+            time.sleep(wait)
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    raise RuntimeError("[NOAA] Max retries exceeded")
+
+
+# Default path for the NOAA intermediate cache
+NOAA_CACHE_PATH = Path("data/noaa_raw.parquet")
 
 
 def fetch_noaa_temperatures(
     start: str,
     end: str,
     api_token: str | None = None,
+    cache_path: "Path | str | None" = NOAA_CACHE_PATH,
 ) -> pd.DataFrame:
     """
     Pull daily TMAX and TMIN from NOAA CDO for four Northeast stations,
@@ -113,6 +131,10 @@ def fetch_noaa_temperatures(
         ISO date strings, e.g. "2022-01-01".
     api_token : str, optional
         NOAA CDO token. Falls back to NOAA_TOKEN env var.
+    cache_path : Path or str or None
+        If set, load from this parquet file when it exists and save to it after
+        a successful fetch.  Pass ``None`` to disable caching entirely.
+        Defaults to ``data/noaa_raw.parquet`` relative to the working directory.
 
     Returns
     -------
@@ -121,6 +143,16 @@ def fetch_noaa_temperatures(
         ne_avg_temp_f   : mean temp across all NE stations (°F)
         ne_freeze_index : max(0, FREEZE_THRESHOLD_F - ne_avg_temp_f)
     """
+    # ── Cache hit? ────────────────────────────────────────────────────────
+    if cache_path is not None:
+        cache_path = Path(cache_path)
+        if cache_path.exists():
+            print(f"[NOAA] Loading cached data from {cache_path}")
+            cached = pd.read_parquet(cache_path)
+            print(f"[NOAA] {len(cached)} weekly rows | "
+                  f"{cached['date'].min().date()} → {cached['date'].max().date()}")
+            return cached
+
     token = api_token or NOAA_TOKEN
     if not token:
         raise ValueError(
@@ -141,11 +173,28 @@ def fetch_noaa_temperatures(
         year_ranges.append((cur.strftime("%Y-%m-%d"), chunk_end.strftime("%Y-%m-%d")))
         cur = datetime(cur.year + 1, 1, 1)
 
+    # Per-chunk checkpoint directory — survives a mid-run network failure
+    checkpoint_dir = Path("data/noaa_chunks")
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
     for yr_start, yr_end in year_ranges:
         # Fetch TMAX and TMIN separately — GHCND has both reliably
         for datatype in ("TMAX", "TMIN"):
+            chunk_file = checkpoint_dir / f"{datatype}_{yr_start[:4]}.json"
+
+            # ── Resume: skip chunks already on disk ───────────────────────
+            if chunk_file.exists():
+                import json
+                chunk_records = json.loads(chunk_file.read_text())
+                print(f"[NOAA] Loaded checkpoint: {datatype} {yr_start[:4]} "
+                      f"({len(chunk_records)} records)")
+                records.extend(chunk_records)
+                continue
+
             offset = 1
             dt_fetched = 0   # count for this datatype only
+            chunk_records = []
+
             while True:
                 # Pass stationid as repeated tuple params (not a list)
                 # so requests encodes: ?stationid=X&stationid=Y&...
@@ -162,15 +211,30 @@ def fetch_noaa_temperatures(
                     params.append(("stationid", sid))
 
                 headers = {"token": token}
-                resp = requests.get(
-                    NOAA_BASE_URL, params=params, headers=headers, timeout=30
-                )
-                if resp.status_code == 429:
-                    print("[NOAA] Rate limited — sleeping 10s")
-                    time.sleep(10)
-                    resp = requests.get(
-                        NOAA_BASE_URL, params=params, headers=headers, timeout=30
-                    )
+                resp = None
+                for attempt in range(1, 5):
+                    try:
+                        resp = requests.get(
+                            NOAA_BASE_URL, params=params, headers=headers, timeout=60
+                        )
+                    except (requests.exceptions.Timeout,
+                            requests.exceptions.ConnectionError) as exc:
+                        wait = 10 * attempt
+                        print(f"[NOAA] {type(exc).__name__} for {datatype} {yr_start}→{yr_end} "
+                              f"(attempt {attempt}/4) — retrying in {wait}s")
+                        time.sleep(wait)
+                        resp = None
+                        continue
+                    if resp.status_code == 429:
+                        wait = 15 * attempt
+                        print(f"[NOAA] Rate limited — sleeping {wait}s")
+                        time.sleep(wait)
+                        resp = None
+                        continue
+                    break  # success or non-retryable HTTP error
+                if resp is None:
+                    print(f"[NOAA] All retries exhausted for {datatype} {yr_start}→{yr_end} — skipping chunk")
+                    break
                 if not resp.ok:
                     print(f"[NOAA] HTTP {resp.status_code} for {datatype} "
                           f"{yr_start}→{yr_end}: {resp.text[:200]}")
@@ -185,7 +249,7 @@ def fetch_noaa_temperatures(
 
                 for r in batch:
                     r["datatype_fetched"] = datatype
-                records.extend(batch)
+                chunk_records.extend(batch)
                 dt_fetched += len(batch)
 
                 meta  = data.get("metadata", {}).get("resultset", {})
@@ -197,13 +261,12 @@ def fetch_noaa_temperatures(
                 offset += 1000
                 time.sleep(0.3)
 
-                total = int(meta.get("count", 0))
-                print(f"[NOAA] {datatype} {yr_start}→{yr_end}: "
-                      f"fetched {len(records)} / {total} so far")
-                if offset + 1000 > total:
-                    break
-                offset += 1000
-                time.sleep(0.3)
+            # ── Save checkpoint for this chunk ────────────────────────────
+            if chunk_records:
+                import json
+                chunk_file.write_text(json.dumps(chunk_records))
+                print(f"[NOAA] Checkpointed {datatype} {yr_start[:4]} → {chunk_file}")
+            records.extend(chunk_records)
 
         time.sleep(0.5)   # between yearly chunks
 
@@ -262,7 +325,16 @@ def fetch_noaa_temperatures(
         (FREEZE_THRESHOLD_F - weekly["ne_avg_temp_f"]).clip(lower=0)
     )
 
-    return weekly[["date", "ne_avg_temp_f", "ne_freeze_index"]]
+    result = weekly[["date", "ne_avg_temp_f", "ne_freeze_index"]]
+
+    # ── Cache save ────────────────────────────────────────────────────────
+    if cache_path is not None:
+        cache_path = Path(cache_path)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        result.to_parquet(cache_path, index=False)
+        print(f"[NOAA] Saved {len(result)} weekly rows to {cache_path}")
+
+    return result
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -274,24 +346,39 @@ def _fetch_trends_single(
     geo: str,
     start: str,
     end: str,
-    retries: int = 3,
+    max_retries: int = 5,
 ) -> pd.DataFrame:
     """
     Pull weekly Google Trends interest-over-time for a keyword list.
     Returns a DataFrame indexed by date with one column per keyword (0-100 scale).
-    Handles rate-limit (429) by backing off exponentially.
+    Uses an outer retry loop with exponential back-off + jitter to handle
+    Google's aggressive 429 rate-limiting (pytrends' built-in retry is too fast).
     """
+    import random
     from pytrends.request import TrendReq
 
-    pytrends = TrendReq(hl="en-US", tz=300, timeout=(10, 30), retries=retries, backoff_factor=1.5)
-
     timeframe = f"{start} {end}"
-    pytrends.build_payload(keywords, cat=0, timeframe=timeframe, geo=geo)
-    time.sleep(1.5)   # polite delay
-    df = pytrends.interest_over_time()
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            # Re-create the session each attempt — helps clear stale cookies.
+            pytrends = TrendReq(hl="en-US", tz=300, timeout=(10, 60), retries=0)
+            pytrends.build_payload(keywords, cat=0, timeframe=timeframe, geo=geo)
+            time.sleep(2 + random.uniform(0, 1))   # polite pre-request delay
+            df = pytrends.interest_over_time()
+            break  # success
+        except Exception as exc:
+            wait = min(15 * (2 ** (attempt - 1)), 120) + random.uniform(0, 10)
+            if attempt < max_retries:
+                print(f"[Trends] Error on attempt {attempt}/{max_retries} "
+                      f"({type(exc).__name__}) — retrying in {wait:.0f}s")
+                time.sleep(wait)
+            else:
+                print(f"[Trends] All {max_retries} attempts failed for {keywords}: {exc}")
+                dates = pd.date_range(start=start, end=end, freq="W-SUN")
+                return pd.DataFrame(0.0, index=dates, columns=keywords)
 
     if df.empty:
-        # Return zeros so the pipeline doesn't crash on sparse geos
         dates = pd.date_range(start=start, end=end, freq="W-SUN")
         return pd.DataFrame(0.0, index=dates, columns=keywords)
 
@@ -555,6 +642,7 @@ def build_full_dataframe(
     end: str | None = None,
     noaa_token: str | None = None,
     skip_noaa: bool = False,
+    noaa_df: "pd.DataFrame | None" = None,
 ) -> pd.DataFrame:
     """
     Assemble the complete long-format DataFrame for the Polar Plunge Index MMM.
@@ -570,6 +658,11 @@ def build_full_dataframe(
     skip_noaa : bool
         If True, skip NOAA fetch and fill ne_freeze_index with zeros.
         Useful for offline / testing mode.
+    noaa_df : pd.DataFrame, optional
+        Pre-fetched NOAA result (from a previous ``fetch_noaa_temperatures``
+        call). When provided, skip_noaa and noaa_token are ignored and this
+        DataFrame is used directly — handy when the Trends fetch failed and
+        you want to resume without re-running the slow NOAA fetch.
 
     Returns
     -------
@@ -584,7 +677,9 @@ def build_full_dataframe(
     print(f"[PPI] Destinations: {DESTINATIONS}")
 
     # ── 1. Northeast Freeze Index ──────────────────────────────────────────
-    if skip_noaa:
+    if noaa_df is not None:
+        print(f"[NOAA] Using pre-fetched NOAA data ({len(noaa_df)} weekly rows) — skipping fetch.")
+    elif skip_noaa:
         print("[NOAA] Skipping NOAA fetch (skip_noaa=True) — using zeros.")
         weekly_dates = pd.date_range(start=start, end=end, freq="W-SUN")
         noaa_df = pd.DataFrame({
