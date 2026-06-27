@@ -48,7 +48,7 @@ def _dest_color(destination: str) -> str:
 
 # ─────────────────────────────────────────────────────────────────────────────
 
-def plot_raw_data_hierarchical(df: pd.DataFrame) -> plt.Figure:
+def plot_raw_data_hierarchical(df: pd.DataFrame, freeze_threshold_f: float = 25.0) -> plt.Figure:
     """
     Multi-panel EDA overview.
 
@@ -61,6 +61,8 @@ def plot_raw_data_hierarchical(df: pd.DataFrame) -> plt.Figure:
         Long-format DataFrame with columns:
         [date, destination, arrivals, promo_search_spend,
          inspiration_search_spend, ne_freeze_index]
+    freeze_threshold_f : float, optional
+        Freeze threshold temperature in °F. Defaults to 25.0.
     """
     destinations = df["destination"].unique().tolist()
     n_dest = len(destinations)
@@ -74,8 +76,8 @@ def plot_raw_data_hierarchical(df: pd.DataFrame) -> plt.Figure:
         freeze_df["date"], freeze_df["ne_freeze_index"],
         color="#4393c3", alpha=0.7, label="NE Freeze Index"
     )
-    axes[0].set_ylabel("°F below 25°F")
-    axes[0].set_title("Northeast Freeze Index (°F below 25°F threshold)", fontweight="bold")
+    axes[0].set_ylabel(f"°F below {freeze_threshold_f:.0f}°F")
+    axes[0].set_title(f"Northeast Freeze Index (°F below {freeze_threshold_f:.0f}°F threshold)", fontweight="bold")
     axes[0].legend(loc="upper right", fontsize=9)
 
     # ── Row 1: Channel proxies ─────────────────────────────────────────────
@@ -132,7 +134,7 @@ def plot_raw_data_hierarchical(df: pd.DataFrame) -> plt.Figure:
 
 # ─────────────────────────────────────────────────────────────────────────────
 
-def plot_freeze_vs_arrivals(df: pd.DataFrame) -> plt.Figure:
+def plot_freeze_vs_arrivals(df: pd.DataFrame, freeze_threshold_f: float = 25.0) -> plt.Figure:
     """
     Scatter plot: NE Freeze Index (x) vs. Arrivals (y) per destination.
     Reveals whether cold NE weather correlates with warm-destination travel intent.
@@ -162,7 +164,7 @@ def plot_freeze_vs_arrivals(df: pd.DataFrame) -> plt.Figure:
             ax.plot(x_line, m * x_line + b, color="black", linewidth=1.5, linestyle="--", alpha=0.6)
 
         ax.set_title(dest, fontweight="bold", color=color)
-        ax.set_xlabel("NE Freeze Index (°F below 25°F)")
+        ax.set_xlabel(f"NE Freeze Index (°F below {freeze_threshold_f:.0f}°F)")
         ax.set_ylabel("Arrival Signal (index)")
 
     # Hide unused axes

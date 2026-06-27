@@ -106,8 +106,6 @@ def _noaa_request(endpoint: str, params: dict, token: str, max_retries: int = 3)
         resp.raise_for_status()
         return resp.json()
     raise RuntimeError("[NOAA] Max retries exceeded")
-
-
 # Default path for the NOAA intermediate cache
 NOAA_CACHE_PATH = Path("data/noaa_raw.parquet")
 
@@ -117,6 +115,7 @@ def fetch_noaa_temperatures(
     end: str,
     api_token: str | None = None,
     cache_path: "Path | str | None" = NOAA_CACHE_PATH,
+    freeze_threshold_f: float = 25.0,
 ) -> pd.DataFrame:
     """
     Pull daily TMAX and TMIN from NOAA CDO for four Northeast stations,
@@ -135,13 +134,16 @@ def fetch_noaa_temperatures(
         If set, load from this parquet file when it exists and save to it after
         a successful fetch.  Pass ``None`` to disable caching entirely.
         Defaults to ``data/noaa_raw.parquet`` relative to the working directory.
+    freeze_threshold_f : float, optional
+        Degrees Fahrenheit threshold. Any temperature below this counts toward
+        the freeze index. Defaults to 25.0.
 
     Returns
     -------
     pd.DataFrame with columns [date, ne_avg_temp_f, ne_freeze_index]
         date            : week-ending Sunday
         ne_avg_temp_f   : mean temp across all NE stations (°F)
-        ne_freeze_index : max(0, FREEZE_THRESHOLD_F - ne_avg_temp_f)
+        ne_freeze_index : max(0, freeze_threshold_f - ne_avg_temp_f)
     """
     # ── Cache hit? ────────────────────────────────────────────────────────
     if cache_path is not None:
@@ -149,6 +151,11 @@ def fetch_noaa_temperatures(
         if cache_path.exists():
             print(f"[NOAA] Loading cached data from {cache_path}")
             cached = pd.read_parquet(cache_path)
+            # Recompute the freeze index using the specified threshold
+            if "ne_avg_temp_f" in cached.columns:
+                cached["ne_freeze_index"] = (
+                    (freeze_threshold_f - cached["ne_avg_temp_f"]).clip(lower=0)
+                )
             print(f"[NOAA] {len(cached)} weekly rows | "
                   f"{cached['date'].min().date()} → {cached['date'].max().date()}")
             return cached
@@ -322,7 +329,7 @@ def fetch_noaa_temperatures(
 
     # Northeast Freeze Index: degrees below threshold, floored at 0
     weekly["ne_freeze_index"] = (
-        (FREEZE_THRESHOLD_F - weekly["ne_avg_temp_f"]).clip(lower=0)
+        (freeze_threshold_f - weekly["ne_avg_temp_f"]).clip(lower=0)
     )
 
     result = weekly[["date", "ne_avg_temp_f", "ne_freeze_index"]]
@@ -654,6 +661,7 @@ def build_full_dataframe(
     noaa_token: str | None = None,
     skip_noaa: bool = False,
     noaa_df: "pd.DataFrame | None" = None,
+    freeze_threshold_f: float = 25.0,
 ) -> pd.DataFrame:
     """
     Assemble the complete long-format DataFrame for the Polar Plunge Index MMM.
@@ -690,6 +698,12 @@ def build_full_dataframe(
     # ── 1. Northeast Freeze Index ──────────────────────────────────────────
     if noaa_df is not None:
         print(f"[NOAA] Using pre-fetched NOAA data ({len(noaa_df)} weekly rows) — skipping fetch.")
+        # Recompute freeze index using specified threshold in case it changed
+        noaa_df = noaa_df.copy()
+        if "ne_avg_temp_f" in noaa_df.columns:
+            noaa_df["ne_freeze_index"] = (
+                (freeze_threshold_f - noaa_df["ne_avg_temp_f"]).clip(lower=0)
+            )
     elif skip_noaa:
         print("[NOAA] Skipping NOAA fetch (skip_noaa=True) — using zeros.")
         weekly_dates = pd.date_range(start=start, end=end, freq="W-SUN")
@@ -700,7 +714,9 @@ def build_full_dataframe(
         })
     else:
         print("[NOAA] Fetching Northeast temperatures...")
-        noaa_df = fetch_noaa_temperatures(start=start, end=end, api_token=noaa_token)
+        noaa_df = fetch_noaa_temperatures(
+            start=start, end=end, api_token=noaa_token, freeze_threshold_f=freeze_threshold_f
+        )
         print(f"[NOAA] Done — {len(noaa_df)} weekly rows.")
 
     # ── 2. Channel spend proxies (US-wide, shared) ────────────────────────
